@@ -168,7 +168,15 @@ function onFormSubmitTrigger(e) {
     templateFolder = DriveApp.getFolderById(templateFolderId);
     targetFolder = DriveApp.getFolderById(targetFolderId);
   } catch (err) {
-    logStatus(cleanCompanyName, name, "失敗", "資料夾 ID 設定錯誤或權限不足");
+    logStatus(
+      cleanCompanyName,
+      name,
+      "失敗",
+      "資料夾 ID 設定錯誤或權限不足",
+      formattedPhone,
+      formattedConsultTime,
+      "尚未建立",
+    );
     return;
   }
 
@@ -182,6 +190,9 @@ function onFormSubmitTrigger(e) {
       name,
       "失敗",
       "在範本資料夾中找不到名為【" + sheetName + "】的範本文件",
+      formattedPhone,
+      formattedConsultTime,
+      "尚未建立",
     );
     return;
   }
@@ -279,6 +290,15 @@ function onFormSubmitTrigger(e) {
   } else {
     // 讀取不到諮商日期，維持放在原目標資料夾，並寄信通知
     folderCreationWarning = true;
+    logStatus(
+      cleanCompanyName,
+      name,
+      "失敗",
+      "諮商時間欄位無法讀取或格式錯誤，檔案已存放於根資料夾",
+      formattedPhone,
+      consultTime || "（空白）",
+      "根資料夾（未分類）",
+    );
     var alertEmail =
       PropertiesService.getScriptProperties().getProperty("ALERT_EMAIL");
     if (alertEmail) {
@@ -304,6 +324,10 @@ function onFormSubmitTrigger(e) {
       );
     }
   }
+
+  var folderLabelForLog = consultDateLabel
+    ? consultDateLabel
+    : "（根資料夾-未分類，缺諮商日期）";
 
   // 若有 NCL 會變 (NCL王大明)，若有諮商所會直接黏在檔名最後面
   var newFileName =
@@ -502,7 +526,14 @@ function onFormSubmitTrigger(e) {
     sheet.getRange(row, 1, 1, sheet.getLastColumn()).setBackground("#f3f3f3");
   }
 
-  updateYearlyChecklist(formattedPhone, twYear);
+  updateYearlyChecklist(
+    cleanCompanyName,
+    formattedPhone,
+    twYear,
+    name,
+    formattedConsultTime,
+    folderLabelForLog,
+  );
   updateCaseNameInEapSheet(formattedPhone, name, twYear, gender);
 
   logStatus(
@@ -512,16 +543,26 @@ function onFormSubmitTrigger(e) {
     "已成功自動生成 Word 表格檔案",
     formattedPhone,
     formattedConsultTime,
+    folderLabelForLog,
   );
 }
 
-function logStatus(company, name, status, msg, phone, time) {
+function logStatus(company, name, status, msg, phone, time, folder) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var errorSheet = ss.getSheetByName("系統錯誤紀錄");
   if (errorSheet) {
     var p = typeof phone !== "undefined" ? phone : "";
     var t = typeof time !== "undefined" ? time : "";
-    errorSheet.appendRow([new Date(), company, name, status, msg, p, t]);
+    errorSheet.appendRow([
+      new Date(),
+      company,
+      name,
+      status,
+      msg,
+      p,
+      t,
+      folder || "",
+    ]);
     SpreadsheetApp.flush();
   }
 }
@@ -537,7 +578,7 @@ function sendDailyErrorSummaryEmail() {
   var lastRow = errorSheet.getLastRow();
   if (lastRow < 1) return;
 
-  var recordData = errorSheet.getRange(1, 1, lastRow, 7).getValues();
+  var recordData = errorSheet.getRange(1, 1, lastRow, 8).getValues();
 
   var successList = [];
   var failureList = [];
@@ -550,6 +591,7 @@ function sendDailyErrorSummaryEmail() {
     var msg = recordData[i][4];
     var phone = recordData[i][5];
     var time = recordData[i][6];
+    var folder = recordData[i][7] || "";
 
     // 1. 處理【諮商時間】的整形手術
     var formattedTime =
@@ -584,12 +626,18 @@ function sendDailyErrorSummaryEmail() {
       failureList.push(
         "• [" +
           formattedExecTime +
-          " 錯誤] " +
+          " 失敗]\n" +
           company +
           " " +
           name +
-          " -> 原因：" +
-          msg,
+          " | 手機：" +
+          phone +
+          " | 來談時間：" +
+          formattedTime +
+          "\n" +
+          "失敗原因：" +
+          msg +
+          (folder ? "\n預計存放資料夾：" + folder : ""),
       );
     }
   }
@@ -630,7 +678,7 @@ function sendDailyErrorSummaryEmail() {
   );
 
   if (lastRow > 1) {
-    errorSheet.getRange(2, 1, lastRow - 1, 7).clearContent();
+    errorSheet.getRange(2, 1, lastRow - 1, 8).clearContent();
   }
 }
 
@@ -886,7 +934,14 @@ function onOpen() {
 // =========================================================================
 // 第三模組：新試算表年度總表自動註記工具（由主功能自動調用）
 // =========================================================================
-function updateYearlyChecklist(phone, twYear) {
+function updateYearlyChecklist(
+  company,
+  phone,
+  twYear,
+  name,
+  consultTimeDisplay,
+  folderLabel,
+) {
   var myEmail =
     PropertiesService.getScriptProperties().getProperty("ALERT_EMAIL");
   var targetSS = SpreadsheetApp.openById(
@@ -990,12 +1045,32 @@ function updateYearlyChecklist(phone, twYear) {
 
   // 若兩輪都找不到，寄信通知
   if (!foundAndMarked) {
+    logStatus(
+      company,
+      name,
+      "失敗",
+      "找不到EAP聯絡總表中對應之登記紀錄（查無此手機或無法標記補交）",
+      phone,
+      consultTimeDisplay,
+      folderLabel,
+    );
+
     MailApp.sendEmail(
       myEmail,
       "【自動化系統通知】EAP聯絡總表查無可註記之個案",
-      "個案手機號碼：【" +
+      "個案姓名：" +
+        name +
+        "\n" +
+        "個案手機號碼：" +
         phone +
-        "】已成功製作 Word 檔，但在新表的【" +
+        "\n" +
+        "來談時間：" +
+        consultTimeDisplay +
+        "\n" +
+        "系統存放資料夾：" +
+        folderLabel +
+        "\n\n" +
+        "已成功製作 Word 檔，但在新表的【" +
         sheetName +
         "】工作表中找不到手機相符且欄A為「未勾選(false)」的登記紀錄，亦找不到含「給空白」的補交記錄，無法自動註記，請人工核對。",
     );
