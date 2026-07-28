@@ -32,6 +32,7 @@ function onFormSubmitTrigger(e) {
   var city = values["工作縣市"] ? values["工作縣市"][0] : "無";
   var factoryArea = values["所屬廠區"] ? values["所屬廠區"][0] : "無";
   var identityStatus = values["身分別"] ? values["身分別"][0] : "無";
+  var moaSubCompany = values["隸屬機構"] ? values["隸屬機構"][0] : "無";
 
   // 自動剔除工作表名稱前方的數字與點，用於存檔名
   var cleanCompanyName = sheetName.replace(/^\d+\.\s*/, "");
@@ -353,6 +354,7 @@ function onFormSubmitTrigger(e) {
   body.replaceText("{{諮商時間}}", formattedConsultTime);
   body.replaceText("{{員工編號}}", empId);
   body.replaceText("{{子公司}}", subCompany);
+  body.replaceText("{{隸屬機構}}", moaSubCompany);
   body.replaceText("{{工作縣市}}", city);
   body.replaceText("{{所屬廠區}}", factoryArea);
   body.replaceText("{{身分別}}", identityStatus);
