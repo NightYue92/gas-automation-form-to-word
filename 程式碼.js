@@ -1,4 +1,98 @@
+// =========================================================================
+// 【新增】對外的表單提交進入點
+// 這個函式是實際掛在「觸發器」上的函式。
+// 它只負責一件事：把真正的處理邏輯包在 try/catch 裡，
+// 確保「任何」例外（包括 LockService 排隊過多）都一定會被記錄下來，
+// 不會再有「悄悄失敗、系統錯誤紀錄裡卻查不到」的情況。
+// =========================================================================
 function onFormSubmitTrigger(e) {
+  try {
+    onFormSubmitTrigger_(e);
+  } catch (err) {
+    handleFormSubmitError_(e, err);
+  }
+}
+
+// =========================================================================
+// 【新增】統一的失敗處理：記錄到「系統錯誤紀錄」分頁 + 寄警示信
+// 因為錯誤有可能發生在「連姓名、公司都還沒讀出來」的最早期階段
+// （例如這次遇到的 LockService 排隊過多），所以這裡要用自己的一層
+// try/catch 盡量安全地把能拿到的欄位撈出來，拿不到就用預設值代替。
+// =========================================================================
+function handleFormSubmitError_(e, err) {
+  var cleanCompanyName = "未知企業（讀取失敗）";
+  var name = "";
+  var formattedPhone = "未知";
+  var consultTime = "未知";
+
+  try {
+    var sheet = e.range.getSheet();
+    var sheetName = sheet.getName();
+    cleanCompanyName = sheetName.replace(/^\d+\.\s*/, "");
+
+    var values = e.namedValues || {};
+    name = values["姓名"] ? values["姓名"][0] : "";
+    formattedPhone = values["聯絡電話(手機)"]
+      ? values["聯絡電話(手機)"][0]
+      : "未知";
+    consultTime = values["第一次諮商時間"]
+      ? values["第一次諮商時間"][0]
+      : "未知";
+  } catch (innerErr) {
+    // 連基本欄位都讀不到時，維持上面的預設值即可，不讓記錄本身再出錯
+  }
+
+  var errMsg = err && err.message ? err.message : String(err);
+
+  logStatus(
+    cleanCompanyName,
+    name,
+    "失敗",
+    "系統發生未預期錯誤：" + errMsg,
+    formattedPhone,
+    consultTime,
+    "尚未建立",
+  );
+
+  try {
+    var alertEmail =
+      PropertiesService.getScriptProperties().getProperty("ALERT_EMAIL");
+    if (alertEmail) {
+      MailApp.sendEmail(
+        alertEmail,
+        "【自動化系統嚴重錯誤】個案資料製作失敗，請盡快人工確認",
+        "您好：\n\n系統在處理表單提交時發生未預期錯誤，此筆個案的 Word 表格「尚未」自動製作，請盡快人工確認並補做。\n\n" +
+          "━━━━━━━━━━━━━━━━━━━━━━\n" +
+          "• 企業名稱：" +
+          cleanCompanyName +
+          "\n" +
+          "• 個案姓名：" +
+          (name || "（未讀取到）") +
+          "\n" +
+          "• 手機號碼：" +
+          formattedPhone +
+          "\n" +
+          "• 諮商時間：" +
+          consultTime +
+          "\n" +
+          "• 錯誤訊息：" +
+          errMsg +
+          "\n" +
+          "━━━━━━━━━━━━━━━━━━━━━━\n\n" +
+          "本信件由系統自動發送。",
+      );
+    }
+  } catch (mailErr) {
+    // 連警示信都寄不出去的話，至少「系統錯誤紀錄」分頁裡還有這筆紀錄
+    Logger.log("[handleFormSubmitError_] 寄送警示信失敗：" + mailErr.message);
+  }
+}
+
+// =========================================================================
+// 原本的主要處理邏輯（改名加上底線 _，代表這是內部函式，
+// 不要直接把它掛在觸發器上；觸發器要掛的是上面新增的 onFormSubmitTrigger）
+// =========================================================================
+function onFormSubmitTrigger_(e) {
   var sheet = e.range.getSheet();
   var sheetName = sheet.getName(); // 抓取工作表名稱（含編號，例如 "1. 中信"）
   var range = e.range;
@@ -111,12 +205,44 @@ function onFormSubmitTrigger(e) {
 
   // ==========================================
   // 3. 利用「時間戳記」自動計算【跨年自動歸零】的流水號
+  // 【修改】加入 LockService 自動重試機制：
+  // 遇到「排隊過多（too many LockService operations）」這種瞬間性錯誤時，
+  // 先短暫等待再重試，最多重試 3 次，仍失敗才真正拋出例外
+  // （交由最外層的 onFormSubmitTrigger 統一記錄與寄信）。
   // ==========================================
   var formattedSeq;
   var lock = LockService.getScriptLock();
-  try {
-    lock.waitLock(15000); // 等待最多 15 秒，超時會拋出例外
+  var lockAcquired = false;
+  var maxLockRetries = 3;
 
+  for (var lockAttempt = 1; lockAttempt <= maxLockRetries; lockAttempt++) {
+    try {
+      lock.waitLock(15000); // 等待最多 15 秒，超時會拋出例外
+      lockAcquired = true;
+      break;
+    } catch (lockErr) {
+      var isQueueOverflow =
+        lockErr.message &&
+        lockErr.message.indexOf("too many LockService operations") !== -1;
+
+      if (isQueueOverflow && lockAttempt < maxLockRetries) {
+        // 瞬間排隊過多：短暫等待後重試（3秒、6秒漸進式）
+        Logger.log(
+          "[LockService] 排隊過多，第 " +
+            lockAttempt +
+            " 次重試前先等待 " +
+            3 * lockAttempt +
+            " 秒",
+        );
+        Utilities.sleep(3000 * lockAttempt);
+      } else {
+        // 非排隊過多的其他錯誤，或已重試到上限，直接往外拋出
+        throw lockErr;
+      }
+    }
+  }
+
+  try {
     var timestampStr = values["時間戳記"] ? values["時間戳記"][0] : "";
     var currentYear = new Date().getFullYear();
 
@@ -154,7 +280,9 @@ function onFormSubmitTrigger(e) {
     var formattedNum = ("000" + yearlyCount).slice(-3);
     formattedSeq = twYear.toString() + formattedNum;
   } finally {
-    lock.releaseLock();
+    if (lockAcquired) {
+      lock.releaseLock();
+    }
   }
 
   // ==========================================
@@ -819,13 +947,16 @@ function batchSearchAndGenerateWord() {
       }
 
       // (C) 真正動工製作唯一一份最準確的 Word 檔案
+      // 【修改】這裡改成呼叫 onFormSubmitTrigger_（不含外層 try/catch 的原始版本），
+      // 讓錯誤能繼續往外拋，維持原本「⚠️ 找到：...但製作Word失敗」的顯示邏輯，
+      // 不會被外層的 onFormSubmitTrigger 吃掉錯誤訊息。
       try {
         var mockEvent = createMockEvent(
           targetSheetToMake,
           targetRowToMake,
           finalHeaders,
         );
-        onFormSubmitTrigger(mockEvent);
+        onFormSubmitTrigger_(mockEvent);
         rowResult =
           "✅ 已製作：" +
           targetSheetToMake.getName().replace(/^\d+\.\s*/, "") +
@@ -1445,7 +1576,7 @@ function sendDailyUpcomingCaseReminder() {
 
 // =========================================================================
 // 新功能 B-1：批量製作 ─「有資料才製作」
-//   找到表單資料 → 產完整版（呼叫現有 onFormSubmitTrigger）
+//   找到表單資料 → 產完整版（呼叫現有 onFormSubmitTrigger_）
 //   找不到資料   → 跳過，B 欄顯示「❌ 查無資料」
 // 新功能 B-2：批量製作 ─「全部製作（無資料產空白版）」
 //   找到表單資料 → 產完整版（同 batchSearchAndGenerateWord）
@@ -1618,13 +1749,14 @@ function batchSearchAndGenerateAllWord() {
         }
       }
 
+      // 【修改】同上，改呼叫 onFormSubmitTrigger_，維持原本的錯誤顯示邏輯
       try {
         var mockEvent = createMockEvent(
           targetSheetToMake,
           targetRowToMake,
           finalHeaders,
         );
-        onFormSubmitTrigger(mockEvent);
+        onFormSubmitTrigger_(mockEvent);
         var caseName = "";
         var nameColIdx = finalHeaders.indexOf("姓名") + 1;
         if (nameColIdx > 0)
