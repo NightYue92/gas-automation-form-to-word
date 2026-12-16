@@ -202,6 +202,12 @@ function onFormSubmitTrigger_(e) {
       formattedPhone = phone;
     }
   }
+  // 【新增】每日自動流程沿用舊表單資料時，改用 EAP 總表「下次約的日期」
+  // 作為諮商時間（連帶影響存放的日期子資料夾）
+  if (e.overrideConsultTime) {
+    consultTime = e.overrideConsultTime;
+    formattedConsultTime = e.overrideConsultTime;
+  }
 
   // ==========================================
   // 3. 利用「時間戳記」自動計算【跨年自動歸零】的流水號
@@ -306,7 +312,7 @@ function onFormSubmitTrigger_(e) {
       formattedConsultTime,
       "尚未建立",
     );
-    return;
+    return { ok: false, msg: "資料夾 ID 設定錯誤或權限不足" };
   }
 
   // ==========================================
@@ -323,7 +329,10 @@ function onFormSubmitTrigger_(e) {
       formattedConsultTime,
       "尚未建立",
     );
-    return;
+    return {
+      ok: false,
+      msg: "在範本資料夾中找不到名為【" + sheetName + "】的範本文件",
+    };
   }
   var templateFile = files.next();
 
@@ -666,6 +675,7 @@ function onFormSubmitTrigger_(e) {
     formattedConsultTime,
     folderLabelForLog,
   );
+  return { ok: true };
 }
 
 function logStatus(company, name, status, msg, phone, time, folder) {
@@ -824,6 +834,7 @@ function batchSearchAndGenerateWord() {
 
   var searchPhones = searchSheet.getRange(2, 1, lastRow - 1, 1).getValues();
   var sheets = ss.getSheets();
+  var twYear = new Date().getFullYear() - 1911;
 
   var sheetDataCache = {};
   for (var k = 0; k < sheets.length; k++) {
@@ -842,61 +853,20 @@ function batchSearchAndGenerateWord() {
     var showTimeResult = "—";
 
     // 新增：跨企業時間的紀錄
-    var latestTimestamp = new Date(0);
     var targetSheetToMake = null;
     var targetRowToMake = 0;
 
-    for (var k = 0; k < sheets.length; k++) {
-      var currentSheet = sheets[k];
-      var currentSheetName = currentSheet.getName();
-
-      if (
-        currentSheetName === "系統錯誤紀錄" ||
-        currentSheetName === "批量製作資料"
-      )
-        continue;
-
-      var sheetLastRow = currentSheet.getLastRow();
-      if (sheetLastRow < 2) continue;
-
-      var cachedData = sheetDataCache[currentSheetName];
-      var headers = cachedData[0];
-      var phoneColIndex = headers.indexOf("聯絡電話(手機)") + 1;
-
-      if (phoneColIndex === 0) continue;
-
-      var allSheetPhones = cachedData.slice(1).map(function (row) {
-        return [row[phoneColIndex - 1]];
-      });
-
-      for (var r = allSheetPhones.length - 1; r >= 0; r--) {
-        var sheetPhoneStr = allSheetPhones[r][0]
-          .toString()
-          .replace(/['\D]/g, "");
-
-        if (sheetPhoneStr === cleanSearchPhone) {
-          found = true;
-          var targetRow = r + 2;
-
-          // 1. 抓出這筆資料的時間戳記
-          var tsColIndex = headers.indexOf("時間戳記") + 1;
-          var rowTimestamp =
-            tsColIndex > 0
-              ? new Date(
-                  currentSheet.getRange(targetRow, tsColIndex).getValue(),
-                )
-              : new Date(0);
-
-          // 2. 如果這家公司的填表時間更晚，就更新最高紀錄本
-          if (rowTimestamp > latestTimestamp) {
-            latestTimestamp = rowTimestamp;
-            targetSheetToMake = currentSheet;
-            targetRowToMake = targetRow;
-          }
-          break;
-        }
-      } // 👈 內層迴圈結束 (這家公司看完了)
-    } // 👈 外層迴圈結束 (大腦已經把 40 幾家公司全看完了！！)
+    var hit = _findLatestFormRowByPhoneAndYear(
+      ss,
+      cleanSearchPhone,
+      twYear,
+      sheetDataCache,
+    );
+    if (hit) {
+      found = true;
+      targetSheetToMake = hit.sheet;
+      targetRowToMake = hit.row;
+    }
 
     // ==========================================
     // 3. 當所有公司都看完了，才在最外面進行「唯一一次」的最新資料撈取與 Word 製作
@@ -947,7 +917,10 @@ function batchSearchAndGenerateWord() {
           targetRowToMake,
           finalHeaders,
         );
-        onFormSubmitTrigger_(mockEvent);
+        var res = onFormSubmitTrigger_(mockEvent);
+        if (!res || !res.ok) {
+          throw new Error(res && res.msg ? res.msg : "未知原因");
+        }
         rowResult =
           "✅ 已製作：" +
           targetSheetToMake.getName().replace(/^\d+\.\s*/, "") +
@@ -965,7 +938,7 @@ function batchSearchAndGenerateWord() {
     }
 
     if (!found) {
-      rowResult = "❌ 查無資料";
+      rowResult = "❌ 查無 " + twYear + " 年度表單資料";
       showTimeResult = "—";
     }
 
@@ -1372,6 +1345,9 @@ function sendDailyUpcomingCaseReminder() {
   var twYear = today.getFullYear() - 1911;
   var sheetName = twYear + "年";
   var eapSheet = eapSS.getSheetByName(sheetName);
+  var caseSS = SpreadsheetApp.getActiveSpreadsheet();
+  var formCache = {};
+  var reuseList = [];
 
   if (!eapSheet) {
     _remind(
@@ -1398,6 +1374,7 @@ function sendDailyUpcomingCaseReminder() {
   var colCompany = _findCol(headers, "公司");
   var colCase = _findCol(headers, "個案");
   var colFirm = _findCol(headers, "地點");
+  var colPhone = _findPhoneCol(headers);
 
   if (
     colNextDate === -1 ||
@@ -1421,6 +1398,7 @@ function sendDailyUpcomingCaseReminder() {
       colCompany,
       colCase !== -1 ? colCase : 0,
       colFirm !== -1 ? colFirm : 0,
+      colPhone !== -1 ? colPhone : 0,
     ) + 1;
   var data = eapSheet.getRange(2, 1, lastRow - 1, maxCol).getValues();
 
@@ -1491,6 +1469,52 @@ function sendDailyUpcomingCaseReminder() {
       // (F) 諮商所名稱
       var firmText = colFirm !== -1 ? row[colFirm].toString().trim() : "";
 
+      // (F2) 【新增】先找今年度表單資料（無視反灰/已完成），有就做完整版
+      var rowPhone =
+        colPhone !== -1 ? row[colPhone].toString().replace(/['\D]/g, "") : "";
+      var formHit = rowPhone
+        ? _findLatestFormRowByPhoneAndYear(caseSS, rowPhone, twYear, formCache)
+        : null;
+
+      if (formHit) {
+        try {
+          var mock = createMockEvent(
+            formHit.sheet,
+            formHit.row,
+            formHit.headers,
+          );
+          mock.overrideConsultTime = rawNextDate;
+          var res = onFormSubmitTrigger_(mock);
+          if (!res || !res.ok) {
+            throw new Error(res && res.msg ? res.msg : "未知原因");
+          }
+          eapSheet.getRange(i + 2, colFilled + 1).setValue("V(請留意次數)");
+          reuseList.push(
+            targetMonth +
+              "/" +
+              targetDay +
+              " " +
+              caseName +
+              "（" +
+              companyName +
+              "）：已用 " +
+              formHit.sheet.getName() +
+              " 第 " +
+              formHit.row +
+              " 列舊資料製作完整版",
+          );
+        } catch (err) {
+          failList.push(
+            caseName +
+              "（" +
+              companyName +
+              "）：以舊表單資料製作失敗 - " +
+              err.message,
+          );
+        }
+        continue; // 已處理，不再做空白版
+      }
+
       // (G) 尋找範本
       var templateFile = _findTemplateByCompany(templateFolder, companyName);
       if (!templateFile) {
@@ -1523,6 +1547,15 @@ function sendDailyUpcomingCaseReminder() {
             "）→ " +
             newFileName,
         );
+        // 錯誤報告：查無今年度表單資料，已改做空白版
+        failList.push(
+          caseName +
+            "（" +
+            companyName +
+            "）：查無 " +
+            twYear +
+            " 年度表單資料，已改製作空白版",
+        );
       } catch (err) {
         failList.push(
           caseName + "（" + companyName + "）：製作失敗 - " + err.message,
@@ -1532,7 +1565,12 @@ function sendDailyUpcomingCaseReminder() {
   }
 
   // ── 5. 通知信 ────────────────────────────────────────────────────────
-  if (successList.length === 0 && failList.length === 0) return;
+  if (
+    successList.length === 0 &&
+    failList.length === 0 &&
+    reuseList.length === 0
+  )
+    return;
 
   var rangeLabel = targetDates
     .map(function (dt) {
@@ -1543,7 +1581,19 @@ function sendDailyUpcomingCaseReminder() {
   var emailBody =
     "您好，以下是今日自動製作【" +
     rangeLabel +
-    "】預約個案之空白表格結果：\n\n" +
+    "】預約個案之諮商表格製作結果：\n\n" +
+    "━━━━━━━━━━━━━━━━━━━━━━\n" +
+    "🔁 以舊表單資料製作完整版，請留意次數（共 " +
+    reuseList.length +
+    " 筆）：\n" +
+    (reuseList.length > 0
+      ? reuseList
+          .map(function (s) {
+            return "• " + s;
+          })
+          .join("\n")
+      : "（無）") +
+    "\n\n" +
     "━━━━━━━━━━━━━━━━━━━━━━\n" +
     "✅ 成功製作（共 " +
     successList.length +
@@ -1635,52 +1685,22 @@ function batchSearchAndGenerateAllWord() {
     var cleanSearchPhone = rawSearchPhone.replace(/['\D]/g, "");
 
     var found = false;
-    var latestTimestamp = new Date(0);
     var targetSheetToMake = null;
     var targetRowToMake = 0;
     var showTimeResult = "—";
     var rowResult = "";
 
     // ── 跨工作表找最新一筆表單資料 ──
-    for (var k = 0; k < sheets.length; k++) {
-      var currentSheet = sheets[k];
-      var currentSheetName = currentSheet.getName();
-      if (
-        currentSheetName === "系統錯誤紀錄" ||
-        currentSheetName === "批量製作資料"
-      )
-        continue;
-
-      var cachedData = sheetDataCache[currentSheetName];
-      var hdr = cachedData[0];
-      var phoneColIndex = hdr.indexOf("聯絡電話(手機)") + 1;
-      if (phoneColIndex === 0) continue;
-
-      var allSheetPhones = cachedData.slice(1).map(function (r) {
-        return [r[phoneColIndex - 1]];
-      });
-
-      for (var r = allSheetPhones.length - 1; r >= 0; r--) {
-        var sheetPhoneStr = allSheetPhones[r][0]
-          .toString()
-          .replace(/['\D]/g, "");
-        if (sheetPhoneStr !== cleanSearchPhone) continue;
-
-        found = true;
-        var targetRow = r + 2;
-        var tsColIndex = hdr.indexOf("時間戳記") + 1;
-        var rowTimestamp =
-          tsColIndex > 0
-            ? new Date(currentSheet.getRange(targetRow, tsColIndex).getValue())
-            : new Date(0);
-
-        if (rowTimestamp > latestTimestamp) {
-          latestTimestamp = rowTimestamp;
-          targetSheetToMake = currentSheet;
-          targetRowToMake = targetRow;
-        }
-        break;
-      }
+    var hit = _findLatestFormRowByPhoneAndYear(
+      ss,
+      cleanSearchPhone,
+      twYear,
+      sheetDataCache,
+    );
+    if (hit) {
+      found = true;
+      targetSheetToMake = hit.sheet;
+      targetRowToMake = hit.row;
     }
 
     // ════════════════════════════════════════════════════════════════════
@@ -1725,7 +1745,10 @@ function batchSearchAndGenerateAllWord() {
           targetRowToMake,
           finalHeaders,
         );
-        onFormSubmitTrigger_(mockEvent);
+        var res = onFormSubmitTrigger_(mockEvent);
+        if (!res || !res.ok) {
+          throw new Error(res && res.msg ? res.msg : "未知原因");
+        }
         var caseName = "";
         var nameColIdx = finalHeaders.indexOf("姓名") + 1;
         if (nameColIdx > 0)
@@ -2056,4 +2079,53 @@ function generateBlankTemplateByCompany(companyName) {
   } catch (err) {
     return "❌ 製作失敗：" + err.message;
   }
+}
+
+// 跨所有企業工作表，以手機找「第一次諮商時間」年份＝指定民國年的最新一筆
+// 不看反灰、不看已完成。找不到回傳 null
+function _findLatestFormRowByPhoneAndYear(ss, cleanPhone, twYear, cache) {
+  var sheets = ss.getSheets();
+  var best = null;
+  var bestTs = -1;
+
+  for (var k = 0; k < sheets.length; k++) {
+    var name = sheets[k].getName();
+    if (name === "系統錯誤紀錄" || name === "批量製作資料") continue;
+
+    if (!cache[name]) cache[name] = sheets[k].getDataRange().getValues();
+    var data = cache[name];
+    if (data.length < 2) continue;
+
+    var hdr = data[0];
+    var pc = hdr.indexOf("聯絡電話(手機)");
+    var tc = hdr.indexOf("第一次諮商時間");
+    var tsc = hdr.indexOf("時間戳記");
+    if (pc === -1 || tc === -1) continue;
+
+    for (var r = data.length - 1; r >= 1; r--) {
+      var p = String(data[r][pc]).replace(/['\D]/g, "");
+      if (p !== cleanPhone) continue;
+
+      var yr = _extractYear(data[r][tc]);
+      if (isNaN(yr) || yr - 1911 !== twYear) continue;
+
+      var ts = 0;
+      if (tsc !== -1) {
+        var tv = data[r][tsc];
+        ts = tv instanceof Date ? tv.getTime() : new Date(tv).getTime() || 0;
+      }
+      if (ts > bestTs) {
+        bestTs = ts;
+        best = { sheet: sheets[k], row: r + 1, headers: hdr };
+      }
+      break; // 此工作表由下往上的第一筆即最新，換下一家
+    }
+  }
+  return best;
+}
+
+function _extractYear(v) {
+  if (v instanceof Date) return v.getFullYear();
+  var m = String(v).match(/(\d{4})/);
+  return m ? parseInt(m[1], 10) : NaN;
 }
