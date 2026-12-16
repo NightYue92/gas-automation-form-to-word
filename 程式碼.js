@@ -337,48 +337,39 @@ function onFormSubmitTrigger_(e) {
     var eapSS = SpreadsheetApp.openById(
       PropertiesService.getScriptProperties().getProperty("EAP_SHEET_ID"),
     );
-    var eapSheetName = twYear + "年";
-    var eapSheet = eapSS.getSheetByName(eapSheetName);
+    var cleanTargetPhone = String(phone).replace(/['\D]/g, "");
+    var eapMatched = false;
 
-    if (eapSheet) {
-      var eapLastRow = eapSheet.getLastRow();
-      if (eapLastRow >= 2) {
-        var eapHeaders = eapSheet
-          .getRange(1, 1, 1, eapSheet.getLastColumn())
-          .getValues()[0];
-        var colPhone =
-          eapHeaders.indexOf("手機") !== -1
-            ? eapHeaders.indexOf("手機")
-            : eapHeaders.indexOf("電話");
-        var colNcl = eapHeaders.indexOf("個案");
-        var colFirm = eapHeaders.indexOf("地點");
+    // 先查當年度，找不到再查下一年度
+    for (var yOff = 0; yOff <= 1 && !eapMatched; yOff++) {
+      var eapInfo = _loadEapYearInfo(eapSS, twYear + yOff);
+      if (!eapInfo || eapInfo.data.length === 0) continue;
 
-        if (colPhone === -1 || colNcl === -1 || colFirm === -1) {
-          throw new Error(
-            "EAP總表找不到必要欄位（手機／個案／地點），請確認標題列",
-          );
-        }
+      var colPhone = _findPhoneCol(eapInfo.headers);
+      var colNcl = eapInfo.headers.indexOf("個案");
+      var colFirm = eapInfo.headers.indexOf("地點");
 
-        var maxCol = Math.max(colPhone, colNcl, colFirm) + 1;
-        var eapData = eapSheet
-          .getRange(2, 1, eapLastRow - 1, maxCol)
-          .getValues();
-        var cleanTargetPhone = String(phone).replace(/['\D]/g, "");
+      if (colPhone === -1 || colNcl === -1 || colFirm === -1) {
+        throw new Error(
+          "EAP總表【" +
+            eapInfo.sheetName +
+            "】找不到必要欄位（手機／個案／地點），請確認標題列",
+        );
+      }
 
-        for (var e = eapData.length - 1; e >= 0; e--) {
-          var eapPhoneStr = eapData[e][colPhone]
-            .toString()
-            .replace(/['\D]/g, "");
-
-          if (eapPhoneStr === cleanTargetPhone) {
-            if (eapData[e][colNcl].toString().indexOf("NCL") !== -1) {
-              nclText = "NCL";
-            }
-            if (eapData[e][colFirm]) {
-              firmText = eapData[e][colFirm].toString().trim();
-            }
-            break;
+      for (var ei = eapInfo.data.length - 1; ei >= 0; ei--) {
+        var eapPhoneStr = eapInfo.data[ei][colPhone]
+          .toString()
+          .replace(/['\D]/g, "");
+        if (eapPhoneStr === cleanTargetPhone) {
+          if (eapInfo.data[ei][colNcl].toString().indexOf("NCL") !== -1) {
+            nclText = "NCL";
           }
+          if (eapInfo.data[ei][colFirm]) {
+            firmText = eapInfo.data[ei][colFirm].toString().trim();
+          }
+          eapMatched = true;
+          break;
         }
       }
     }
@@ -1075,114 +1066,119 @@ function updateYearlyChecklist(
   consultTimeDisplay,
   folderLabel,
 ) {
-  var myEmail =
-    PropertiesService.getScriptProperties().getProperty("ALERT_EMAIL");
-  var targetSS = SpreadsheetApp.openById(
-    PropertiesService.getScriptProperties().getProperty("EAP_SHEET_ID"),
-  );
+  var props = PropertiesService.getScriptProperties();
+  var myEmail = props.getProperty("ALERT_EMAIL");
+  var targetSS = SpreadsheetApp.openById(props.getProperty("EAP_SHEET_ID"));
 
-  var sheetName = twYear + "年";
-  var targetSheet = targetSS.getSheetByName(sheetName);
-
-  if (!targetSheet) {
-    MailApp.sendEmail(
-      myEmail,
-      "【自動化系統警告】找不到年度工作表",
-      "系統試圖註記但找不到名為【" + sheetName + "】的工作表。",
-    );
-    return;
-  }
-
-  var lastRow = targetSheet.getLastRow();
-  if (lastRow < 2) {
-    MailApp.sendEmail(
-      myEmail,
-      "【自動化系統通知】年度工作表尚無資料",
-      "工作表【" + sheetName + "】目前是空的。",
-    );
-    return;
-  }
-
-  // 先讀標題列，動態找欄位索引
-  var headers = targetSheet
-    .getRange(1, 1, 1, targetSheet.getLastColumn())
-    .getValues()[0];
-  var colDone = headers.indexOf("已完成");
-  var colPhone =
-    headers.indexOf("手機") !== -1
-      ? headers.indexOf("手機")
-      : headers.indexOf("電話");
-  var colFilled = headers.indexOf("表格已填");
-
-  if (colDone === -1 || colPhone === -1 || colFilled === -1) {
-    MailApp.sendEmail(
-      myEmail,
-      "【自動化系統警告】EAP總表找不到必要欄位",
-      "在【" +
-        sheetName +
-        "】找不到「已完成」、「手機」或「表格已填」欄位，請確認標題列。",
-    );
-    return;
-  }
-
-  var maxCol = Math.max(colDone, colPhone, colFilled) + 1;
-  var dataRange = targetSheet.getRange(2, 1, lastRow - 1, maxCol).getValues();
   var cleanTargetPhone = phone.toString().replace(/['\D]/g, "");
   var foundAndMarked = false;
+  var searchNotes = [];
 
-  for (var i = dataRange.length - 1; i >= 0; i--) {
-    var currentPhoneStr = dataRange[i][colPhone]
-      .toString()
-      .replace(/['\D]/g, "");
-    var isCheckboxTrue = dataRange[i][colDone];
+  // 先查當年度，找不到再查下一年度（僅限下一年）
+  for (var yOff = 0; yOff <= 1 && !foundAndMarked; yOff++) {
+    var yr = twYear + yOff;
+    var sheetName = yr + "年";
+    var info = _loadEapYearInfo(targetSS, yr);
 
-    if (currentPhoneStr === cleanTargetPhone) {
-      if (isCheckboxTrue === false) {
+    if (!info) {
+      searchNotes.push("【" + sheetName + "】工作表不存在");
+      continue;
+    }
+    if (info.data.length === 0) {
+      searchNotes.push("【" + sheetName + "】工作表尚無資料");
+      continue;
+    }
+
+    var headers = info.headers;
+    var targetSheet = info.sheet;
+    var dataRange = info.data;
+
+    var colDone = headers.indexOf("已完成");
+    var colPhone = _findPhoneCol(headers);
+    var colFilled = headers.indexOf("表格已填");
+
+    if (colDone === -1 || colPhone === -1 || colFilled === -1) {
+      searchNotes.push(
+        "【" + sheetName + "】找不到「已完成」、「手機」或「表格已填」欄位",
+      );
+      continue;
+    }
+
+    // ── 第一輪：手機相符且「已完成」未勾選 ──
+    for (var i = dataRange.length - 1; i >= 0; i--) {
+      var currentPhoneStr = dataRange[i][colPhone]
+        .toString()
+        .replace(/['\D]/g, "");
+      var isCheckboxTrue = dataRange[i][colDone];
+
+      if (currentPhoneStr === cleanTargetPhone && isCheckboxTrue === false) {
         var targetRow = i + 2;
         targetSheet.getRange(targetRow, colFilled + 1).setValue("V(系統)");
         foundAndMarked = true;
         break;
       }
     }
-  }
 
-  // ── 第二輪：若找不到「已完成=FALSE」的資料，改找最新一筆含「給空白」且手機相符的資料 ──
-  if (!foundAndMarked) {
-    for (var i = dataRange.length - 1; i >= 0; i--) {
-      var currentPhoneStr = dataRange[i][colPhone]
-        .toString()
-        .replace(/['\D]/g, "");
-      var filledVal = dataRange[i][colFilled]
-        ? dataRange[i][colFilled].toString().trim()
-        : "";
+    // ── 第二輪：找最新一筆含「給空白」且手機相符的資料 ──
+    if (!foundAndMarked) {
+      for (var j = dataRange.length - 1; j >= 0; j--) {
+        var phoneStr2 = dataRange[j][colPhone].toString().replace(/['\D]/g, "");
+        var filledVal = dataRange[j][colFilled]
+          ? dataRange[j][colFilled].toString().trim()
+          : "";
 
-      if (
-        currentPhoneStr === cleanTargetPhone &&
-        filledVal.indexOf("給空白") !== -1
-      ) {
-        var targetRow = i + 2;
-        targetSheet.getRange(targetRow, colFilled + 1).setValue("已補交(系統)");
-        foundAndMarked = true;
-        Logger.log(
-          "[updateYearlyChecklist] 個案補交：手機=" +
-            phone +
-            " 第" +
-            targetRow +
-            "列 原表格已填=" +
-            filledVal,
-        );
-        break;
+        if (
+          phoneStr2 === cleanTargetPhone &&
+          filledVal.indexOf("給空白") !== -1
+        ) {
+          var targetRow2 = j + 2;
+          targetSheet
+            .getRange(targetRow2, colFilled + 1)
+            .setValue("已補交(系統)");
+          foundAndMarked = true;
+          Logger.log(
+            "[updateYearlyChecklist] 個案補交：手機=" +
+              phone +
+              " 【" +
+              sheetName +
+              "】第" +
+              targetRow2 +
+              "列 原表格已填=" +
+              filledVal,
+          );
+          break;
+        }
       }
+    }
+
+    if (foundAndMarked) {
+      if (yOff === 1) {
+        Logger.log(
+          "[updateYearlyChecklist] 當年度查無，已於下一年度【" +
+            sheetName +
+            "】完成註記：手機=" +
+            phone,
+        );
+      }
+    } else {
+      searchNotes.push("【" + sheetName + "】查無手機相符的可註記登記紀錄");
     }
   }
 
-  // 若兩輪都找不到，寄信通知
+  // 兩年都找不到 → 記錄 + 寄信
   if (!foundAndMarked) {
+    var searchedYears = "【" + twYear + "年】、【" + (twYear + 1) + "年】";
+    var detail = searchNotes.join("；");
+
     logStatus(
       company,
       name,
       "失敗",
-      "找不到EAP聯絡總表中對應之登記紀錄（查無此手機或無法標記補交）",
+      "找不到EAP聯絡總表中對應之登記紀錄（已查 " +
+        searchedYears +
+        "：" +
+        detail +
+        "）",
       phone,
       consultTimeDisplay,
       folderLabel,
@@ -1203,9 +1199,12 @@ function updateYearlyChecklist(
         "系統存放資料夾：" +
         folderLabel +
         "\n\n" +
-        "已成功製作 Word 檔，但在新表的【" +
-        sheetName +
-        "】工作表中找不到手機相符且欄A為「未勾選(false)」的登記紀錄，亦找不到含「給空白」的補交記錄，無法自動註記，請人工核對。",
+        "已成功製作 Word 檔，但已查詢 " +
+        searchedYears +
+        " 工作表，仍找不到手機相符且「已完成」未勾選的登記紀錄，" +
+        "亦找不到含「給空白」的補交記錄，無法自動註記，請人工核對。\n\n" +
+        "查詢明細：" +
+        detail,
     );
   }
 }
@@ -1218,98 +1217,104 @@ function updateCaseNameInEapSheet(phone, fullName, twYear, gender) {
     var targetSS = SpreadsheetApp.openById(
       PropertiesService.getScriptProperties().getProperty("EAP_SHEET_ID"),
     );
-
-    var sheetName = twYear + "年";
-    var targetSheet = targetSS.getSheetByName(sheetName);
-    if (!targetSheet) {
-      Logger.log("[updateCase] 找不到工作表：" + sheetName);
-      return;
-    }
-
-    var lastRow = targetSheet.getLastRow();
-    if (lastRow < 2) {
-      Logger.log("[updateCase] 工作表無資料");
-      return;
-    }
-
-    var headers = targetSheet
-      .getRange(1, 1, 1, targetSheet.getLastColumn())
-      .getValues()[0];
-
-    var colPhone =
-      headers.indexOf("手機") !== -1
-        ? headers.indexOf("手機")
-        : headers.indexOf("電話");
-    var colCase = headers.indexOf("個案");
-
-    Logger.log("[updateCase] colPhone=" + colPhone + " colCase=" + colCase);
-
-    if (colPhone === -1 || colCase === -1) {
-      Logger.log(
-        "[updateCase] 找不到必要欄位，headers=" + JSON.stringify(headers),
-      );
-      return;
-    }
-
-    var maxCol = Math.max(colPhone, colCase) + 1;
-    var data = targetSheet.getRange(2, 1, lastRow - 1, maxCol).getValues();
     var cleanTargetPhone = phone.toString().replace(/['\D]/g, "");
 
-    Logger.log(
-      "[updateCase] 搜尋手機=" +
-        cleanTargetPhone +
-        " 全名=" +
-        fullName +
-        " 年度=" +
-        twYear,
-    );
+    // 先查當年度，找不到再查下一年度
+    for (var yOff = 0; yOff <= 1; yOff++) {
+      var info = _loadEapYearInfo(targetSS, twYear + yOff);
+      if (!info) {
+        Logger.log("[updateCase] 找不到工作表：" + (twYear + yOff) + "年");
+        continue;
+      }
+      if (info.data.length === 0) {
+        Logger.log("[updateCase] 【" + info.sheetName + "】無資料");
+        continue;
+      }
 
-    for (var i = data.length - 1; i >= 0; i--) {
-      var rowPhone = data[i][colPhone].toString().replace(/['\D]/g, "");
+      var colPhone = _findPhoneCol(info.headers);
+      var colCase = info.headers.indexOf("個案");
+      if (colPhone === -1 || colCase === -1) {
+        Logger.log(
+          "[updateCase] 【" +
+            info.sheetName +
+            "】找不到必要欄位，headers=" +
+            JSON.stringify(info.headers),
+        );
+        continue;
+      }
 
-      // 每筆都印出來比對
-      Logger.log("[updateCase] 第" + (i + 2) + "列 手機=" + rowPhone);
+      var data = info.data;
+      var targetSheet = info.sheet;
 
-      if (rowPhone !== cleanTargetPhone) continue;
+      for (var i = data.length - 1; i >= 0; i--) {
+        var rowPhone = data[i][colPhone].toString().replace(/['\D]/g, "");
+        if (rowPhone !== cleanTargetPhone) continue;
 
-      var original = data[i][colCase].toString().trim();
-      Logger.log("[updateCase] 找到！原始個案欄=" + original);
+        // ── 在此年度找到對應列，處理完即結束整個函式 ──
+        var original = data[i][colCase].toString().trim();
+        Logger.log(
+          "[updateCase] 【" +
+            info.sheetName +
+            "】找到！第" +
+            (i + 2) +
+            "列 原始個案欄=" +
+            original,
+        );
 
-      var hasNcl = original.indexOf("NCL") !== -1;
-      var prefix = hasNcl ? "NCL" : "";
-      var hasSir = original.indexOf("先生") !== -1;
-      var hasMiss = original.indexOf("小姐") !== -1;
+        var hasNcl = original.indexOf("NCL") !== -1;
+        var prefix = hasNcl ? "NCL" : "";
+        var hasSir = original.indexOf("先生") !== -1;
+        var hasMiss = original.indexOf("小姐") !== -1;
 
-      // 無稱呼時：若有 NCL 則依性別補上，否則略過
-      if (!hasSir && !hasMiss) {
-        if (hasNcl) {
-          var suffix = gender === "男" ? "先生" : "小姐";
-          var newValue = prefix + fullName + suffix;
-          Logger.log("[updateCase] NCL無稱呼，依性別補上：" + newValue);
-          if (newValue !== original) {
-            targetSheet.getRange(i + 2, colCase + 1).setValue(newValue);
-            Logger.log("[updateCase] 已寫入第" + (i + 2) + "列");
+        if (!hasSir && !hasMiss) {
+          if (hasNcl) {
+            var suffix1 = gender === "男" ? "先生" : "小姐";
+            var newValue1 = prefix + fullName + suffix1;
+            if (newValue1 !== original) {
+              targetSheet.getRange(i + 2, colCase + 1).setValue(newValue1);
+              Logger.log(
+                "[updateCase] NCL無稱呼，依性別補上並寫入：" + newValue1,
+              );
+            }
+          } else {
+            Logger.log("[updateCase] 無稱呼且無NCL，略過不處理");
           }
-        } else {
-          Logger.log("[updateCase] 無稱呼且無NCL，略過不處理");
+          return;
         }
-        break;
+
+        var suffix = hasSir ? "先生" : "小姐";
+        var newValue = prefix + fullName + suffix;
+
+        if (newValue === original) {
+          Logger.log("[updateCase] 新舊相同，不寫入");
+          return;
+        }
+
+        targetSheet.getRange(i + 2, colCase + 1).setValue(newValue);
+        Logger.log(
+          "[updateCase] 已寫入第" +
+            (i + 2) +
+            "列：" +
+            original +
+            " → " +
+            newValue,
+        );
+        return;
       }
 
-      var suffix = hasSir ? "先生" : "小姐";
-      var newValue = prefix + fullName + suffix;
-
-      Logger.log("[updateCase] 原值=" + original + " 新值=" + newValue);
-
-      if (newValue === original) {
-        Logger.log("[updateCase] 新舊相同，不寫入");
-        break;
-      }
-
-      targetSheet.getRange(i + 2, colCase + 1).setValue(newValue);
-      Logger.log("[updateCase] 已寫入第" + (i + 2) + "列");
-      break;
+      Logger.log(
+        "[updateCase] 【" + info.sheetName + "】查無此手機，改查下一年度",
+      );
     }
+
+    Logger.log(
+      "[updateCase] 已查 " +
+        twYear +
+        "年、" +
+        (twYear + 1) +
+        "年，皆查無手機=" +
+        cleanTargetPhone,
+    );
   } catch (err) {
     Logger.log("[updateCase] 發生錯誤：" + err.message);
   }
@@ -1609,45 +1614,11 @@ function batchSearchAndGenerateAllWord() {
   var today = new Date();
   var twYear = today.getFullYear() - 1911;
 
-  // ── 開啟 EAP 總表，備用（當表單找不到資料時使用）──────────────────
+  // ── 開啟 EAP 總表（依年度快取，當表單找不到資料時使用）──
   var eapSS = SpreadsheetApp.openById(eapSheetId);
-  var sheetName = twYear + "年";
-  var eapSheet = eapSS.getSheetByName(sheetName);
+  var eapYearCache = {};
 
-  var eapHeaders,
-    colEapPhone,
-    colEapCase,
-    colEapFirm,
-    colEapFilled,
-    colEapCompany;
-  var eapData = [];
-  if (eapSheet && eapSheet.getLastRow() >= 2) {
-    eapHeaders = eapSheet
-      .getRange(1, 1, 1, eapSheet.getLastColumn())
-      .getValues()[0];
-    colEapPhone =
-      eapHeaders.indexOf("手機") !== -1
-        ? eapHeaders.indexOf("手機")
-        : eapHeaders.indexOf("電話");
-    colEapCase = _findCol(eapHeaders, "個案");
-    colEapFirm = _findCol(eapHeaders, "地點");
-    colEapFilled = _findCol(eapHeaders, "表格已填");
-    colEapCompany = _findCol(eapHeaders, "公司");
-
-    var maxEapCol =
-      Math.max(
-        colEapPhone !== -1 ? colEapPhone : 0,
-        colEapCase !== -1 ? colEapCase : 0,
-        colEapFirm !== -1 ? colEapFirm : 0,
-        colEapFilled !== -1 ? colEapFilled : 0,
-        colEapCompany !== -1 ? colEapCompany : 0,
-      ) + 1;
-    eapData = eapSheet
-      .getRange(2, 1, eapSheet.getLastRow() - 1, maxEapCol)
-      .getValues();
-  }
-
-  // ── 建立各表單工作表快取 ─────────────────────────────────────────────
+  // ── 建立各表單工作表快取 ──
   var sheets = ss.getSheets();
   var sheetDataCache = {};
   for (var k = 0; k < sheets.length; k++) {
@@ -1670,7 +1641,7 @@ function batchSearchAndGenerateAllWord() {
     var showTimeResult = "—";
     var rowResult = "";
 
-    // ── 跨工作表找最新一筆表單資料（同原本 batchSearchAndGenerateWord）──
+    // ── 跨工作表找最新一筆表單資料 ──
     for (var k = 0; k < sheets.length; k++) {
       var currentSheet = sheets[k];
       var currentSheetName = currentSheet.getName();
@@ -1713,20 +1684,19 @@ function batchSearchAndGenerateAllWord() {
     }
 
     // ════════════════════════════════════════════════════════════════════
-    // 情況一：找到表單資料 → 產完整版（同 batchSearchAndGenerateWord）
+    // 情況一：找到表單資料 → 產完整版
     // ════════════════════════════════════════════════════════════════════
     if (found && targetSheetToMake !== null) {
       var finalHeaders = targetSheetToMake
         .getRange(1, 1, 1, targetSheetToMake.getLastColumn())
         .getValues()[0];
 
-      // 諮商時間（寫入 D 欄）
       var cachedHeaders = sheetDataCache[targetSheetToMake.getName()][0];
       var cachedRows = sheetDataCache[targetSheetToMake.getName()];
       var timeColInCache = cachedHeaders.indexOf("第一次諮商時間");
       var rawConsultTime =
         timeColInCache !== -1 && targetRowToMake - 1 < cachedRows.length
-          ? cachedRows[targetRowToMake - 1][timeColInCache] // targetRowToMake 是 1-based，陣列是 0-based
+          ? cachedRows[targetRowToMake - 1][timeColInCache]
           : "";
       showTimeResult = "未提供時間";
       if (rawConsultTime) {
@@ -1749,7 +1719,6 @@ function batchSearchAndGenerateAllWord() {
         }
       }
 
-      // 【修改】同上，改呼叫 onFormSubmitTrigger_，維持原本的錯誤顯示邏輯
       try {
         var mockEvent = createMockEvent(
           targetSheetToMake,
@@ -1779,37 +1748,62 @@ function batchSearchAndGenerateAllWord() {
     }
 
     // ════════════════════════════════════════════════════════════════════
-    // 情況二：找不到表單資料 → 從 EAP 總表讀資料，產空白版
+    // 情況二：找不到表單資料 → 從 EAP 總表讀資料（當年度→下一年度），產空白版
     // ════════════════════════════════════════════════════════════════════
     var caseName = "未知個案";
     var firmText = "";
     var companyName = "";
+    var eapInfo = null;
     var eapRowIndex = -1;
 
-    if (eapSheet && colEapPhone !== -1) {
-      for (var e = eapData.length - 1; e >= 0; e--) {
-        var eapPhoneStr = eapData[e][colEapPhone]
+    for (var yOff = 0; yOff <= 1 && eapRowIndex === -1; yOff++) {
+      var info = _getEapInfoCached(eapSS, twYear + yOff, eapYearCache);
+      if (!info || info.data.length === 0) continue;
+
+      var cPhone = _findPhoneCol(info.headers);
+      if (cPhone === -1) continue;
+      var cCase = _findCol(info.headers, "個案");
+      var cFirm = _findCol(info.headers, "地點");
+      var cCompany = _findCol(info.headers, "公司");
+
+      for (var ei = info.data.length - 1; ei >= 0; ei--) {
+        var eapPhoneStr = info.data[ei][cPhone]
           .toString()
           .replace(/['\D]/g, "");
         if (eapPhoneStr !== cleanSearchPhone) continue;
 
-        if (colEapCase !== -1)
-          caseName = eapData[e][colEapCase].toString().trim() || "未知個案";
-        if (colEapFirm !== -1)
-          firmText = eapData[e][colEapFirm].toString().trim();
-        if (colEapCompany !== -1)
-          companyName = eapData[e][colEapCompany]
+        if (cCase !== -1)
+          caseName = info.data[ei][cCase].toString().trim() || "未知個案";
+        if (cFirm !== -1) firmText = info.data[ei][cFirm].toString().trim();
+        if (cCompany !== -1)
+          companyName = info.data[ei][cCompany]
             .toString()
             .trim()
             .replace(/親屬/g, "")
             .trim();
-        eapRowIndex = e + 2;
+        eapInfo = info;
+        eapRowIndex = ei + 2;
         break;
       }
     }
 
+    var searchedYearsDesc = "【" + twYear + "年】、【" + (twYear + 1) + "年】";
+
+    if (eapRowIndex === -1) {
+      rowResult =
+        "❌ 查無資料（表單查無，且EAP總表 " +
+        searchedYearsDesc +
+        " 皆無此手機號碼）";
+      searchSheet.getRange(s + 2, 2).setValue(rowResult);
+      searchSheet.getRange(s + 2, 3).setValue(new Date());
+      continue;
+    }
+
     if (!companyName) {
-      rowResult = "❌ 查無資料（EAP總表亦無此手機號碼或公司欄空白）";
+      rowResult =
+        "❌ 查無資料（EAP總表【" +
+        eapInfo.sheetName +
+        "】找到此手機，但公司欄空白）";
       searchSheet.getRange(s + 2, 2).setValue(rowResult);
       searchSheet.getRange(s + 2, 3).setValue(new Date());
       continue;
@@ -1824,12 +1818,11 @@ function batchSearchAndGenerateAllWord() {
     }
 
     // 子資料夾依 EAP 總表「下次約的日期」命名
-    var colEapNextDate = _findCol(eapHeaders, "下次約的日期");
+    var colEapNextDate = _findCol(eapInfo.headers, "下次約的日期");
     var rawEapNextDate =
-      colEapNextDate !== -1 && eapRowIndex !== -1
-        ? eapData[eapRowIndex - 2][colEapNextDate].toString().trim()
+      colEapNextDate !== -1
+        ? eapInfo.data[eapRowIndex - 2][colEapNextDate].toString().trim()
         : "";
-    // 從原始字串擷取 m/d（容錯全形括號與空白）
     var folderLabel = "";
     if (rawEapNextDate) {
       var normalized = rawEapNextDate
@@ -1840,13 +1833,19 @@ function batchSearchAndGenerateAllWord() {
       var matchLabel = normalized.match(/^(\d{1,2})\/(\d{1,2})/);
       if (matchLabel) folderLabel = matchLabel[1] + "/" + matchLabel[2];
     }
-    // 若讀不到日期，fallback 用今日
     if (!folderLabel)
       folderLabel = today.getMonth() + 1 + "/" + today.getDate();
     var finalTargetFolder = _getOrCreateSubFolder(targetFolder, folderLabel);
 
+    // 檔名年度：使用實際找到登記紀錄的那一年
     var newFileName =
-      twYear + companyName + "諮商表格(" + caseName + ")" + firmText + "-空";
+      eapInfo.year +
+      companyName +
+      "諮商表格(" +
+      caseName +
+      ")" +
+      firmText +
+      "-空";
 
     try {
       var newFile = templateFile.makeCopy(newFileName, finalTargetFolder);
@@ -1854,13 +1853,19 @@ function batchSearchAndGenerateAllWord() {
       _replaceAllPlaceholdersWithBlank(doc.getBody());
       doc.saveAndClose();
 
-      if (eapSheet && eapRowIndex !== -1 && colEapFilled !== -1) {
-        eapSheet
+      var colEapFilled = _findCol(eapInfo.headers, "表格已填");
+      if (colEapFilled !== -1) {
+        eapInfo.sheet
           .getRange(eapRowIndex, colEapFilled + 1)
           .setValue("給空白(系統)");
       }
 
-      rowResult = "✅ 已製作空白版：" + companyName + " " + caseName;
+      rowResult =
+        "✅ 已製作空白版：" +
+        companyName +
+        " " +
+        caseName +
+        (eapInfo.year !== twYear ? "（取自" + eapInfo.sheetName + "）" : "");
     } catch (err) {
       rowResult = "⚠️ 空白版製作失敗：" + err.message;
     }
@@ -1910,6 +1915,42 @@ function _findTemplateByCompany(folder, companyName) {
     }
   }
   return null;
+}
+
+// 讀取指定民國年的 EAP 工作表（標題列＋全部資料列）；工作表不存在則回傳 null
+function _loadEapYearInfo(eapSS, twYear) {
+  var sheetName = twYear + "年";
+  var sheet = eapSS.getSheetByName(sheetName);
+  if (!sheet) return null;
+
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  var headers =
+    lastCol >= 1 ? sheet.getRange(1, 1, 1, lastCol).getValues()[0] : [];
+  var data =
+    lastRow >= 2 && lastCol >= 1
+      ? sheet.getRange(2, 1, lastRow - 1, lastCol).getValues()
+      : [];
+
+  return {
+    year: twYear,
+    sheetName: sheetName,
+    sheet: sheet,
+    headers: headers,
+    data: data,
+  };
+}
+
+// 找「手機」欄，找不到就找「電話」欄
+function _findPhoneCol(headers) {
+  var c = headers.indexOf("手機");
+  return c !== -1 ? c : headers.indexOf("電話");
+}
+
+// 批量製作用：同一次執行內，每個年度只讀一次
+function _getEapInfoCached(eapSS, year, cache) {
+  if (!(year in cache)) cache[year] = _loadEapYearInfo(eapSS, year);
+  return cache[year];
 }
 
 function _getOrCreateSubFolder(parentFolder, folderName) {
